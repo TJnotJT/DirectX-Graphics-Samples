@@ -264,6 +264,8 @@ void D3D12HelloTriangle::OnInit()
     LoadAssetsCompare();
     CreateRenderTargetReadbackBuffer();
     CreateDepthAsColorTargetReadbackBuffer();
+    CreateReadbackBuffer(m_depthTarget->GetDesc(), m_depthReadbackBuffer);
+    CreateReadbackBuffer(m_sampledDepthTarget->GetDesc(), m_sampledDepthReadbackBuffer);
 }
 
 // Load the rendering pipeline dependencies.
@@ -401,6 +403,16 @@ void D3D12HelloTriangle::LoadPipeline()
             &clearValue,
             IID_PPV_ARGS(&m_depthAsColorTarget)
         );
+
+        // Same layout: receives the exact depth values the compare pass sampled.
+        m_device->CreateCommittedResource(
+            &CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT),
+            D3D12_HEAP_FLAG_NONE,
+            &depthAsColorDesc,
+            D3D12_RESOURCE_STATE_RENDER_TARGET,
+            &clearValue,
+            IID_PPV_ARGS(&m_sampledDepthTarget)
+        );
     }
 
     // Create depth compare buffer
@@ -444,7 +456,7 @@ void D3D12HelloTriangle::LoadPipeline()
     {
         // Describe and create a render target view (RTV) descriptor heap.
         D3D12_DESCRIPTOR_HEAP_DESC rtvHeapDesc = {};
-        rtvHeapDesc.NumDescriptors = FrameCount + 3;
+        rtvHeapDesc.NumDescriptors = FrameCount + 4;
         rtvHeapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
         rtvHeapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
         ThrowIfFailed(m_device->CreateDescriptorHeap(&rtvHeapDesc, IID_PPV_ARGS(&m_rtvHeap)));
@@ -514,6 +526,11 @@ void D3D12HelloTriangle::LoadPipeline()
         // Create RTV for the depth check target.
         m_device->CreateRenderTargetView(m_checkTarget.Get(), nullptr, rtvHandle);
         m_checkRtvHandle = rtvHandle;
+        rtvHandle.Offset(1, m_rtvDescriptorSize);
+
+        // Create RTV for the sampled depth target.
+        m_device->CreateRenderTargetView(m_sampledDepthTarget.Get(), nullptr, rtvHandle);
+        m_sampledDepthRtvHandle = rtvHandle;
         rtvHandle.Offset(1, m_rtvDescriptorSize);
 
         // Create DSV
@@ -803,8 +820,9 @@ void D3D12HelloTriangle::LoadAssetsCompare()
         psoDesc.DepthStencilState.StencilEnable = FALSE;
         psoDesc.SampleMask = UINT_MAX;
         psoDesc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-        psoDesc.NumRenderTargets = 1;
+        psoDesc.NumRenderTargets = 2;
         psoDesc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        psoDesc.RTVFormats[1] = DXGI_FORMAT_R32_FLOAT; // Sampled depth values.
         psoDesc.SampleDesc.Count = 1;
         ThrowIfFailed(m_device->CreateGraphicsPipelineState(&psoDesc, IID_PPV_ARGS(&m_pipelineStateCompare)));
     }
@@ -921,7 +939,81 @@ void D3D12HelloTriangle::RunDepthTest(int variant, bool sampleDepth, bool save)
         const std::wstring name = L"check_early_z_" + earlyZ + L"_" + run;
         const std::string label = std::string("early_z_") + (variant == 0 ? "enabled" : "disabled") + "_" + (sampleDepth ? "sampled" : "control");
         ClassifyCheckTargetAndSave(name + L".png", label);
+
+        // Done after the check pass so the extra COPY_SOURCE transition can't affect it.
+        if (sampleDepth)
+        {
+            CompareDepthCopies(label);
+        }
     }
+}
+
+// Copies the depth buffer to the CPU with CopyTextureRegion (no shader sampling involved) and
+// compares it bit for bit against:
+//   - the depth values the compare pass sampled through the SRV (tests the shader read path)
+//   - SV_Position.z written by the main pass (the early Z vs. shader z difference)
+// Only covered pixels are counted (depth buffer value != clear value 0).
+void D3D12HelloTriangle::CompareDepthCopies(const std::string& label)
+{
+    CopyToReadbackBuffer(m_sampledDepthTarget, m_sampledDepthReadbackBuffer, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    CopyToReadbackBuffer(m_depthAsColorTarget, m_depthAsColorTargetReadbackBuffer, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    CopyToReadbackBuffer(m_depthTarget, m_depthReadbackBuffer, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+
+    const D3D12_RESOURCE_DESC desc = m_depthTarget->GetDesc();
+    const UINT width = (UINT)desc.Width;
+    const UINT height = desc.Height;
+    const UINT rowPitch = (UINT)AlignUp<UINT64>(desc.Width * 4, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
+    D3D12_RANGE readRange = { 0, (SIZE_T)rowPitch * height };
+    D3D12_RANGE writeRange = { 0, 0 };
+
+    const BYTE* copied = nullptr;
+    const BYTE* sampled = nullptr;
+    const BYTE* shaderZ = nullptr;
+    ThrowIfFailed(m_depthReadbackBuffer->Map(0, &readRange, (void**)&copied));
+    ThrowIfFailed(m_sampledDepthReadbackBuffer->Map(0, &readRange, (void**)&sampled));
+    ThrowIfFailed(m_depthAsColorTargetReadbackBuffer->Map(0, &readRange, (void**)&shaderZ));
+
+    UINT64 covered = 0, sampledMismatch = 0, shaderZMismatch = 0;
+    UINT64 sampledMaxUlp = 0, shaderZMaxUlp = 0;
+
+    for (UINT y = 0; y < height; y++)
+    {
+        const UINT32* rowCopied = reinterpret_cast<const UINT32*>(copied + (size_t)y * rowPitch);
+        const UINT32* rowSampled = reinterpret_cast<const UINT32*>(sampled + (size_t)y * rowPitch);
+        const UINT32* rowShaderZ = reinterpret_cast<const UINT32*>(shaderZ + (size_t)y * rowPitch);
+        for (UINT x = 0; x < width; x++)
+        {
+            const UINT32 c = rowCopied[x];
+            if (c == 0)
+            {
+                continue; // Uncovered (cleared to 0.0f).
+            }
+            covered++;
+
+            // All values are non-negative floats, so the bit pattern difference is the ULP distance.
+            if (rowSampled[x] != c)
+            {
+                sampledMismatch++;
+                sampledMaxUlp = (std::max)(sampledMaxUlp, (UINT64)(rowSampled[x] > c ? rowSampled[x] - c : c - rowSampled[x]));
+            }
+            if (rowShaderZ[x] != c)
+            {
+                shaderZMismatch++;
+                shaderZMaxUlp = (std::max)(shaderZMaxUlp, (UINT64)(rowShaderZ[x] > c ? rowShaderZ[x] - c : c - rowShaderZ[x]));
+            }
+        }
+    }
+
+    m_depthReadbackBuffer->Unmap(0, &writeRange);
+    m_sampledDepthReadbackBuffer->Unmap(0, &writeRange);
+    m_depthAsColorTargetReadbackBuffer->Unmap(0, &writeRange);
+
+    char line[512];
+    sprintf_s(line, "%-36s copy vs sampled: %llu/%llu differ (max %llu ulp) -> %s | copy vs SV_Position.z: %llu/%llu differ (%.2f%%, max %llu ulp)\n",
+        label.c_str(),
+        sampledMismatch, covered, sampledMaxUlp, sampledMismatch == 0 ? "PASS" : "FAIL",
+        shaderZMismatch, covered, covered ? 100.0 * shaderZMismatch / covered : 0.0, shaderZMaxUlp);
+    m_checkResults += line;
 }
 
 // Reads the check target from the readback buffer, counts each outcome, and saves a
@@ -1106,11 +1198,13 @@ void D3D12HelloTriangle::PopulateCommandListCompare()
     m_commandList->ResourceBarrier(1, &CD3DX12_RESOURCE_BARRIER::Transition(
         m_depthTarget.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE));
 
-    m_commandList->OMSetRenderTargets(1, &m_depthCompareRtvHandle, FALSE, nullptr);
+    CD3DX12_CPU_DESCRIPTOR_HANDLE compareRtvs[2] = { m_depthCompareRtvHandle, m_sampledDepthRtvHandle };
+    m_commandList->OMSetRenderTargets(2, compareRtvs, FALSE, nullptr);
 
     // Record commands.
     const float clearColor[] = { 0.0f, 0.0f, 0.0f, 1.0f };
     m_commandList->ClearRenderTargetView(m_depthCompareRtvHandle, clearColor, 0, nullptr);
+    m_commandList->ClearRenderTargetView(m_sampledDepthRtvHandle, clearColor, 0, nullptr);
     m_commandList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
     m_commandList->IASetVertexBuffers(0, 1, &m_vertexBufferViewCompare);
     m_commandList->DrawInstanced(4, 1, 0, 0);

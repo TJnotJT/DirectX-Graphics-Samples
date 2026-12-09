@@ -60,6 +60,9 @@ private:
     ComPtr<ID3D12Resource> m_depthAsColorTarget;
     ComPtr<ID3D12Resource> m_depthCompareTarget;
     ComPtr<ID3D12Resource> m_checkTarget; // B = covered by main pass, R = passed GREATER redraw, G = passed EQUAL redraw.
+    ComPtr<ID3D12Resource> m_sampledDepthTarget; // Depth values as sampled by the compare pass.
+    ComPtr<ID3D12Resource> m_depthReadbackBuffer;
+    ComPtr<ID3D12Resource> m_sampledDepthReadbackBuffer;
     ComPtr<ID3D12Resource> m_renderTargetReadbackBuffer;
     ComPtr<ID3D12Resource> m_depthAsColorTargetReadbackBuffer;
     ComPtr<ID3D12CommandAllocator> m_commandAllocator;
@@ -85,6 +88,7 @@ private:
     CD3DX12_CPU_DESCRIPTOR_HANDLE m_depthAsColorSrvHandle;
     CD3DX12_CPU_DESCRIPTOR_HANDLE m_depthCompareRtvHandle;
     CD3DX12_CPU_DESCRIPTOR_HANDLE m_checkRtvHandle;
+    CD3DX12_CPU_DESCRIPTOR_HANDLE m_sampledDepthRtvHandle;
 
     std::string m_checkResults;
 
@@ -107,6 +111,7 @@ private:
     void PopulateCommandListCompare();
     void PopulateCommandListCheck(int i);
     void RunDepthTest(int variant, bool sampleDepth, bool save);
+    void CompareDepthCopies(const std::string& label);
     void ClassifyCheckTargetAndSave(const std::wstring& filename, const std::string& label);
     void SaveRGBA8AsImage(UINT width, UINT height, UINT rowPitch, const BYTE* data, const std::wstring& filename);
     void ExecuteAndWait();

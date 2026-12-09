@@ -76,9 +76,18 @@ float4 VSMainCompare(float4 position : POSITION) : SV_POSITION
 texture2D<float> tex0 : register(t0);
 texture2D<float> tex1 : register(t1);
 
-float4 PSMainCompare(float4 position : SV_POSITION) : SV_TARGET0
+struct PSOutputCompare
+{
+    float4 result : SV_TARGET0;
+    float sampledDepth : SV_TARGET1; // Raw depth value as sampled, for the CPU comparison.
+};
+
+PSOutputCompare PSMainCompare(float4 position : SV_POSITION)
 {
     float val0 = tex0.Load(int3(int2(position.xy), 0));
     float val1 = tex1.Load(int3(int2(position.xy), 0));
-    return val0 == val1 ? float4(0, 1, 0, 1) : float4(1, 0, 0, 1);
+    PSOutputCompare output;
+    output.result = val0 == val1 ? float4(0, 1, 0, 1) : float4(1, 0, 0, 1);
+    output.sampledDepth = val0;
+    return output;
 }
