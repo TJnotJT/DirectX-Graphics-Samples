@@ -428,13 +428,23 @@ void D3D12HelloTriangle::LoadPipeline()
             &clearValue,
             IID_PPV_ARGS(&m_depthCompareTarget)
         );
+
+        // The check target has the same layout as the depth compare target.
+        m_device->CreateCommittedResource(
+            &CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT),
+            D3D12_HEAP_FLAG_NONE,
+            &depthCompareDesc,
+            D3D12_RESOURCE_STATE_RENDER_TARGET,
+            &clearValue,
+            IID_PPV_ARGS(&m_checkTarget)
+        );
     }
 
     // Create RTV descriptor heaps.
     {
         // Describe and create a render target view (RTV) descriptor heap.
         D3D12_DESCRIPTOR_HEAP_DESC rtvHeapDesc = {};
-        rtvHeapDesc.NumDescriptors = FrameCount + 2;
+        rtvHeapDesc.NumDescriptors = FrameCount + 3;
         rtvHeapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
         rtvHeapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
         ThrowIfFailed(m_device->CreateDescriptorHeap(&rtvHeapDesc, IID_PPV_ARGS(&m_rtvHeap)));
@@ -499,6 +509,11 @@ void D3D12HelloTriangle::LoadPipeline()
         // Create RTV for depth compare.
         m_device->CreateRenderTargetView(m_depthCompareTarget.Get(), nullptr, rtvHandle);
         m_depthCompareRtvHandle = rtvHandle;
+        rtvHandle.Offset(1, m_rtvDescriptorSize);
+
+        // Create RTV for the depth check target.
+        m_device->CreateRenderTargetView(m_checkTarget.Get(), nullptr, rtvHandle);
+        m_checkRtvHandle = rtvHandle;
         rtvHandle.Offset(1, m_rtvDescriptorSize);
 
         // Create DSV
@@ -599,16 +614,41 @@ void D3D12HelloTriangle::LoadAssets()
         psoDesc.BlendState = CD3DX12_BLEND_DESC(D3D12_DEFAULT);
         psoDesc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
         psoDesc.DepthStencilState.DepthEnable = TRUE;
-        psoDesc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+        // GREATER (not ALWAYS) so the depth buffer ends up holding the max depth per pixel,
+        // which the check pass relies on. All render targets are still written by the same
+        // winning fragment, so the depth vs. SV_Position.z comparison stays valid.
+        psoDesc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_GREATER;
         psoDesc.DepthStencilState.StencilEnable = FALSE;
         psoDesc.SampleMask = UINT_MAX;
         psoDesc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-        psoDesc.NumRenderTargets = 2;
+        psoDesc.NumRenderTargets = 3;
         psoDesc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
         psoDesc.RTVFormats[1] = DXGI_FORMAT_R32_FLOAT;
+        psoDesc.RTVFormats[2] = DXGI_FORMAT_R8G8B8A8_UNORM;
         psoDesc.DSVFormat = DXGI_FORMAT_D32_FLOAT;
         psoDesc.SampleDesc.Count = 1;
         ThrowIfFailed(m_device->CreateGraphicsPipelineState(&psoDesc, IID_PPV_ARGS(&m_pipelineState[i])));
+
+        // Check pass PSOs: redraw the same triangles with depth writes off.
+        // GREATER should never pass (marks red); EQUAL should pass at every covered pixel (marks green).
+        ComPtr<ID3DBlob> pixelShaderCheck;
+        ThrowIfFailed(D3DCompileFromFile(GetAssetFullPath(L"shaders.hlsl").c_str(), macros, nullptr, "PSMainCheck", "ps_5_0", compileFlags, 0, &pixelShaderCheck, nullptr));
+
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC checkDesc = psoDesc;
+        checkDesc.PS = CD3DX12_SHADER_BYTECODE(pixelShaderCheck.Get());
+        checkDesc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+        checkDesc.NumRenderTargets = 1;
+        checkDesc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        checkDesc.RTVFormats[1] = DXGI_FORMAT_UNKNOWN;
+        checkDesc.RTVFormats[2] = DXGI_FORMAT_UNKNOWN;
+
+        checkDesc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_GREATER;
+        checkDesc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_RED;
+        ThrowIfFailed(m_device->CreateGraphicsPipelineState(&checkDesc, IID_PPV_ARGS(&m_pipelineStateCheck[i][0])));
+
+        checkDesc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_EQUAL;
+        checkDesc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_GREEN;
+        ThrowIfFailed(m_device->CreateGraphicsPipelineState(&checkDesc, IID_PPV_ARGS(&m_pipelineStateCheck[i][1])));
     }
 
     // Create the command list.
@@ -816,64 +856,152 @@ void D3D12HelloTriangle::OnUpdate()
 // Render the scene.
 void D3D12HelloTriangle::OnRender()
 {
-    // Make the comparison with early Z enabled
+    // Runs every frame; images and results are only saved on the first frame.
+    static bool saved = false;
+    const bool save = !saved;
+    if (save)
     {
-        PopulateCommandList(0);
-
-        ExecuteAndWait();
-
-        PopulateCommandListCompare();
-
-        ExecuteAndWait();
-
-        static bool saved0 = false;
-        // Save the comparison to disk.
-        {
-            if (!saved0)
-            {
-                /*CopyRenderTargetToReadbackBuffer(m_frameIndex);
-                SaveRenderTargetReadbackBufferAsImage(L"output.png");
-                CopyDepthAsColorTargetToReadbackBuffer();
-                SaveDepthAsColorTargetReadbackBufferAsImage(L"output2.png");*/
-                CopyDepthCompareTargetToReadbackBuffer();
-                SaveRenderTargetReadbackBufferAsImage(L"compare_early_z_enabled.png");
-                saved0 = true;
-            }
-        }
+        m_checkResults.clear();
     }
 
-
-    // Make the comparison with early Z disabled
+    // For each early Z variant, run a control (depth buffer never sampled) and then a run
+    // where the depth buffer is sampled by the compare pass before the check pass.
+    for (int variant = 0; variant < 2; variant++)
     {
-        PopulateCommandList(1);
+        RunDepthTest(variant, false, save);
+        RunDepthTest(variant, true, save);
+    }
 
-        ExecuteAndWait();
-
-        PopulateCommandListCompare();
-
-        ExecuteAndWait();
-
-        // Save the comparison to disk.
-        static bool saved1 = false;
+    if (save)
+    {
+        FILE* f = nullptr;
+        if (fopen_s(&f, "depth_check_results.txt", "w") == 0 && f)
         {
-            if (!saved1)
-            {
-                /*CopyRenderTargetToReadbackBuffer(m_frameIndex);
-                SaveRenderTargetReadbackBufferAsImage(L"output.png");
-                CopyDepthAsColorTargetToReadbackBuffer();
-                SaveDepthAsColorTargetReadbackBufferAsImage(L"output2.png");*/
-                CopyDepthCompareTargetToReadbackBuffer();
-                SaveRenderTargetReadbackBufferAsImage(L"compare_early_z_disabled.png");
-                saved1 = true;
-            }
+            fputs(m_checkResults.c_str(), f);
+            fclose(f);
         }
+        OutputDebugStringA(m_checkResults.c_str());
+        saved = true;
     }
 
     // Present the frame.
     ThrowIfFailed(m_swapChain->Present(1, 0));
 
-
     WaitForPreviousFrame();
+}
+
+// One full test: main pass, optional depth sampling (compare pass), then the depth check pass.
+// variant: 0 = early Z enabled, 1 = early Z disabled (shader writes SV_DEPTH).
+void D3D12HelloTriangle::RunDepthTest(int variant, bool sampleDepth, bool save)
+{
+    const std::wstring earlyZ = variant == 0 ? L"enabled" : L"disabled";
+    const std::wstring run = sampleDepth ? L"sampled" : L"control";
+
+    PopulateCommandList(variant);
+    ExecuteAndWait();
+
+    if (sampleDepth)
+    {
+        PopulateCommandListCompare();
+        ExecuteAndWait();
+
+        if (save)
+        {
+            CopyDepthCompareTargetToReadbackBuffer();
+            SaveRenderTargetReadbackBufferAsImage(L"compare_early_z_" + earlyZ + L".png");
+        }
+    }
+
+    PopulateCommandListCheck(variant);
+    ExecuteAndWait();
+
+    if (save)
+    {
+        CopyToReadbackBuffer(m_checkTarget, m_renderTargetReadbackBuffer, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        const std::wstring name = L"check_early_z_" + earlyZ + L"_" + run;
+        const std::string label = std::string("early_z_") + (variant == 0 ? "enabled" : "disabled") + "_" + (sampleDepth ? "sampled" : "control");
+        ClassifyCheckTargetAndSave(name + L".png", label);
+    }
+}
+
+// Reads the check target from the readback buffer, counts each outcome, and saves a
+// color-coded image:
+//   green  = covered, EQUAL passed, GREATER did not (correct)
+//   black  = not covered by any triangle, nothing passed (correct)
+//   red    = GREATER passed (false pass: stored depth too low)
+//   yellow = covered but EQUAL did not pass (false reject: stored depth changed or HiZ wrong)
+//   white  = anything else (e.g. EQUAL passed on an uncovered pixel)
+void D3D12HelloTriangle::ClassifyCheckTargetAndSave(const std::wstring& filename, const std::string& label)
+{
+    const D3D12_RESOURCE_DESC desc = m_checkTarget->GetDesc();
+    const UINT width = (UINT)desc.Width;
+    const UINT height = desc.Height;
+    const UINT rowPitch = (UINT)AlignUp<UINT64>(desc.Width * 4, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
+
+    const BYTE* pData = nullptr;
+    D3D12_RANGE readRange = { 0, (SIZE_T)rowPitch * height };
+    ThrowIfFailed(m_renderTargetReadbackBuffer->Map(0, &readRange, reinterpret_cast<void**>(const_cast<BYTE**>(&pData))));
+
+    std::vector<BYTE> out((size_t)width * height * 4);
+    UINT64 ok = 0, empty = 0, falsePass = 0, falseReject = 0, other = 0;
+
+    for (UINT y = 0; y < height; y++)
+    {
+        const BYTE* row = pData + (size_t)y * rowPitch;
+        for (UINT x = 0; x < width; x++)
+        {
+            const bool greaterPassed = row[x * 4 + 0] > 127;
+            const bool equalPassed = row[x * 4 + 1] > 127;
+            const bool covered = row[x * 4 + 2] > 127;
+
+            BYTE r, g, b;
+            if (greaterPassed)                     { falsePass++;   r = 255; g = 0;   b = 0; }
+            else if (covered && equalPassed)       { ok++;          r = 0;   g = 255; b = 0; }
+            else if (covered && !equalPassed)      { falseReject++; r = 255; g = 255; b = 0; }
+            else if (!covered && !equalPassed)     { empty++;       r = 0;   g = 0;   b = 0; }
+            else                                   { other++;       r = 255; g = 255; b = 255; }
+
+            BYTE* o = &out[((size_t)y * width + x) * 4];
+            o[0] = r; o[1] = g; o[2] = b; o[3] = 255;
+        }
+    }
+
+    D3D12_RANGE writeRange = { 0, 0 };
+    m_renderTargetReadbackBuffer->Unmap(0, &writeRange);
+
+    SaveRGBA8AsImage(width, height, width * 4, out.data(), filename);
+
+    char line[512];
+    sprintf_s(line, "%-36s ok=%llu uncovered=%llu false_pass=%llu false_reject=%llu other=%llu -> %s\n",
+        label.c_str(), ok, empty, falsePass, falseReject, other,
+        (falsePass == 0 && falseReject == 0 && other == 0) ? "PASS" : "FAIL");
+    m_checkResults += line;
+}
+
+void D3D12HelloTriangle::SaveRGBA8AsImage(UINT width, UINT height, UINT rowPitch, const BYTE* data, const std::wstring& filename)
+{
+    ComPtr<IWICImagingFactory> wicFactory;
+    ThrowIfFailed(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wicFactory)));
+
+    ComPtr<IWICBitmap> bitmap;
+    ThrowIfFailed(wicFactory->CreateBitmapFromMemory(width, height, GUID_WICPixelFormat32bppRGBA,
+        rowPitch, rowPitch * height, const_cast<BYTE*>(data), &bitmap));
+
+    ComPtr<IWICStream> stream;
+    ThrowIfFailed(wicFactory->CreateStream(&stream));
+    ThrowIfFailed(stream->InitializeFromFilename(filename.c_str(), GENERIC_WRITE));
+
+    ComPtr<IWICBitmapEncoder> encoder;
+    ThrowIfFailed(wicFactory->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder));
+    ThrowIfFailed(encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache));
+
+    ComPtr<IWICBitmapFrameEncode> frame;
+    ComPtr<IPropertyBag2> props;
+    ThrowIfFailed(encoder->CreateNewFrame(&frame, &props));
+    ThrowIfFailed(frame->Initialize(props.Get()));
+    ThrowIfFailed(frame->WriteSource(bitmap.Get(), nullptr));
+    ThrowIfFailed(frame->Commit());
+    ThrowIfFailed(encoder->Commit());
 }
 
 void D3D12HelloTriangle::OnDestroy()
@@ -905,13 +1033,14 @@ void D3D12HelloTriangle::PopulateCommandList(int i)
     // Indicate that the back buffer will be used as a render target.
     m_commandList->ResourceBarrier(1, &CD3DX12_RESOURCE_BARRIER::Transition(m_renderTargets[m_frameIndex].Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET));
 
-    CD3DX12_CPU_DESCRIPTOR_HANDLE rtvhandles[2] = { m_rtvHandles[m_frameIndex], m_depthAsColorRtvHandle };
-    m_commandList->OMSetRenderTargets(2, rtvhandles, FALSE, &m_dsvHandle);
+    CD3DX12_CPU_DESCRIPTOR_HANDLE rtvhandles[3] = { m_rtvHandles[m_frameIndex], m_depthAsColorRtvHandle, m_checkRtvHandle };
+    m_commandList->OMSetRenderTargets(3, rtvhandles, FALSE, &m_dsvHandle);
 
     // Record commands.
     const float clearColor[] = { 0.0f, 0.0f, 0.0f, 1.0f };
     m_commandList->ClearRenderTargetView(m_rtvHandles[m_frameIndex], clearColor, 0, nullptr);
     m_commandList->ClearRenderTargetView(m_depthAsColorRtvHandle, clearColor, 0, nullptr);
+    m_commandList->ClearRenderTargetView(m_checkRtvHandle, clearColor, 0, nullptr);
     m_commandList->ClearDepthStencilView(m_dsvHandle, D3D12_CLEAR_FLAG_DEPTH, 0.0f, 0, 0, nullptr);
     m_commandList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     m_commandList->IASetVertexBuffers(0, 1, &m_vertexBufferView);
@@ -919,6 +1048,31 @@ void D3D12HelloTriangle::PopulateCommandList(int i)
 
     // Indicate that the back buffer will now be used to present.
     m_commandList->ResourceBarrier(1, &CD3DX12_RESOURCE_BARRIER::Transition(m_renderTargets[m_frameIndex].Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT));
+
+    ThrowIfFailed(m_commandList->Close());
+}
+
+// Redraws the main pass's triangles against its depth buffer (depth writes off).
+// The check target already holds the main pass coverage in blue; this marks red where
+// the GREATER redraw passes and green where the EQUAL redraw passes.
+void D3D12HelloTriangle::PopulateCommandListCheck(int i)
+{
+    ThrowIfFailed(m_commandAllocator->Reset());
+    ThrowIfFailed(m_commandList->Reset(m_commandAllocator.Get(), m_pipelineStateCheck[i][0].Get()));
+
+    m_commandList->SetGraphicsRootSignature(m_rootSignature.Get());
+    m_commandList->RSSetViewports(1, &m_viewport);
+    m_commandList->RSSetScissorRects(1, &m_scissorRect);
+    m_commandList->OMSetRenderTargets(1, &m_checkRtvHandle, FALSE, &m_dsvHandle);
+    m_commandList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    m_commandList->IASetVertexBuffers(0, 1, &m_vertexBufferView);
+
+    // GREATER: nothing should pass.
+    m_commandList->DrawInstanced((UINT)m_vertices.size(), 1, 0, 0);
+
+    // EQUAL: the fragment that wrote each pixel should pass again.
+    m_commandList->SetPipelineState(m_pipelineStateCheck[i][1].Get());
+    m_commandList->DrawInstanced((UINT)m_vertices.size(), 1, 0, 0);
 
     ThrowIfFailed(m_commandList->Close());
 }

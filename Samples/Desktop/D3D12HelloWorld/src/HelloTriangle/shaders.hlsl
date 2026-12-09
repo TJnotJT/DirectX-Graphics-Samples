@@ -29,6 +29,7 @@ struct PSOutput
 {
     float4 color0 : SV_TARGET0;
     float color1 : SV_TARGET1;
+    float4 coverage : SV_TARGET2; // Check target: blue marks pixels covered by the main pass.
 #if DISABLE_EARLY_Z == 1
     float depth : SV_DEPTH;
 #endif
@@ -39,6 +40,28 @@ PSOutput PSMain(PSInput input)
     PSOutput output;
     output.color0 = input.color;
     output.color1 = input.position.z;
+    output.coverage = float4(0, 0, 1, 1);
+#if DISABLE_EARLY_Z == 1
+    output.depth = input.position.z;
+#endif
+    return output;
+}
+
+// Check pass: redraws the same triangles against the existing depth buffer with depth
+// writes off. The PSO's render target write mask selects which channel gets marked
+// (red for the GREATER redraw, green for the EQUAL redraw).
+struct PSOutputCheck
+{
+    float4 color : SV_TARGET0;
+#if DISABLE_EARLY_Z == 1
+    float depth : SV_DEPTH; // Must match how the depth buffer was written.
+#endif
+};
+
+PSOutputCheck PSMainCheck(PSInput input)
+{
+    PSOutputCheck output;
+    output.color = float4(1, 1, 1, 1);
 #if DISABLE_EARLY_Z == 1
     output.depth = input.position.z;
 #endif

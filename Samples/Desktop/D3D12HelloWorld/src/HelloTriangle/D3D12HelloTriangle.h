@@ -13,6 +13,7 @@
 
 #include "DXSample.h"
 #include <vector>
+#include <string>
 
 using namespace DirectX;
 
@@ -58,6 +59,7 @@ private:
     ComPtr<ID3D12Resource> m_depthTarget;
     ComPtr<ID3D12Resource> m_depthAsColorTarget;
     ComPtr<ID3D12Resource> m_depthCompareTarget;
+    ComPtr<ID3D12Resource> m_checkTarget; // B = covered by main pass, R = passed GREATER redraw, G = passed EQUAL redraw.
     ComPtr<ID3D12Resource> m_renderTargetReadbackBuffer;
     ComPtr<ID3D12Resource> m_depthAsColorTargetReadbackBuffer;
     ComPtr<ID3D12CommandAllocator> m_commandAllocator;
@@ -70,6 +72,7 @@ private:
     ComPtr<ID3D12DescriptorHeap> m_srvHeapGpu;
     ComPtr<ID3D12PipelineState> m_pipelineState[2]; // 0 for early Z; 1 for early Z disabled.
     ComPtr<ID3D12PipelineState> m_pipelineStateCompare;
+    ComPtr<ID3D12PipelineState> m_pipelineStateCheck[2][2]; // [early Z variant][0 = GREATER, 1 = EQUAL]
     ComPtr<ID3D12GraphicsCommandList> m_commandList;
     UINT m_rtvDescriptorSize;
     UINT m_dsvDescriptorSize;
@@ -81,6 +84,9 @@ private:
     CD3DX12_CPU_DESCRIPTOR_HANDLE m_depthSrvHandle;
     CD3DX12_CPU_DESCRIPTOR_HANDLE m_depthAsColorSrvHandle;
     CD3DX12_CPU_DESCRIPTOR_HANDLE m_depthCompareRtvHandle;
+    CD3DX12_CPU_DESCRIPTOR_HANDLE m_checkRtvHandle;
+
+    std::string m_checkResults;
 
     // App resources.
     ComPtr<ID3D12Resource> m_vertexBuffer;
@@ -99,6 +105,10 @@ private:
     void LoadAssetsCompare();
     void PopulateCommandList(int i);
     void PopulateCommandListCompare();
+    void PopulateCommandListCheck(int i);
+    void RunDepthTest(int variant, bool sampleDepth, bool save);
+    void ClassifyCheckTargetAndSave(const std::wstring& filename, const std::string& label);
+    void SaveRGBA8AsImage(UINT width, UINT height, UINT rowPitch, const BYTE* data, const std::wstring& filename);
     void ExecuteAndWait();
     void WaitForPreviousFrame();
     void UpdateGPUDescriptors();
